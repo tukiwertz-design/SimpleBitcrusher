@@ -1,0 +1,172 @@
+#include "PluginProcessor.h"
+
+namespace
+{
+    const juce::ParameterID bitsID   { "bits",   1 };
+    const juce::ParameterID rateID   { "rate",   1 };
+    const juce::ParameterID mixID    { "mix",    1 };
+    const juce::ParameterID outputID { "output", 1 };
+}
+
+BitcrusherProcessor::BitcrusherProcessor()
+    : AudioProcessor (BusesProperties()
+                        .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
+                        .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+      apvts (*this, nullptr, "PARAMS", createLayout())
+{
+}
+
+juce::AudioProcessorValueTreeState::ParameterLayout BitcrusherProcessor::createLayout()
+{
+    using namespace juce;
+    std::vector<std::unique_ptr<RangedAudioParameter>> params;
+
+    // Bit depth: 1 to 24 bits (fractional values give smooth sweeps)
+    params.push_back (std::make_unique<AudioParameterFloat> (
+        bitsID, "Bit Depth", NormalisableRange<float> (1.0f, 24.0f, 0.01f), 8.0f));
+
+    // Sample-rate reduction factor: 1 = off, 100 = extreme
+    params.push_back (std::make_unique<AudioParameterFloat> (
+        rateID, "Downsample", NormalisableRange<float> (1.0f, 100.0f, 0.01f, 0.4f), 1.0f));
+
+    params.push_back (std::make_unique<AudioParameterFloat> (
+        mixID, "Mix", NormalisableRange<float> (0.0f, 1.0f, 0.001f), 1.0f));
+
+    params.push_back (std::make_unique<AudioParameterFloat> (
+        outputID, "Output (dB)", NormalisableRange<float> (-24.0f, 12.0f, 0.1f), 0.0f));
+
+    return { params.begin(), params.end() };
+}
+
+void BitcrusherProcessor::prepareToPlay (double sampleRate, int)
+{
+    for (int i = 0; i < maxChannels; ++i)
+    {
+        heldSample[i] = 0.0f;
+        phase[i] = 0.0f;
+    }
+
+    mixSmoothed.reset (sampleRate, 0.02);
+    gainSmoothed.reset (sampleRate, 0.02);
+    mixSmoothed.setCurrentAndTargetValue (*apvts.getRawParameterValue ("mix"));
+    gainSmoothed.setCurrentAndTargetValue (
+        juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("output")->load()));
+}
+
+bool BitcrusherProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+{
+    const auto& out = layouts.getMainOutputChannelSet();
+    if (out != juce::AudioChannelSet::mono() && out != juce::AudioChannelSet::stereo())
+        return false;
+    return out == layouts.getMainInputChannelSet();
+}
+
+void BitcrusherProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    juce::ScopedNoDenormals noDenormals;
+
+    const int numChannels = juce::jmin (buffer.getNumChannels(), maxChannels);
+    const int numSamples  = buffer.getNumSamples();
+
+    const float bits   = apvts.getRawParameterValue ("bits")->load();
+    const float factor = apvts.getRawParameterValue ("rate")->load();
+    mixSmoothed.setTargetValue (apvts.getRawParameterValue ("mix")->load());
+    gainSmoothed.setTargetValue (
+        juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("output")->load()));
+
+    // Number of quantisation steps per unit amplitude (signal range is -1..+1)
+    const float steps = std::pow (2.0f, bits - 1.0f);
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        const float mix  = mixSmoothed.getNextValue();
+        const float gain = gainSmoothed.getNextValue();
+
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            float* data = buffer.getWritePointer (ch);
+            const float dry = data[i];
+
+            // Sample-rate reduction (sample & hold)
+            phase[ch] += 1.0f;
+            if (phase[ch] >= factor)
+            {
+                phase[ch] -= factor;
+                // Bit-depth reduction (quantise)
+                heldSample[ch] = std::round (dry * steps) / steps;
+            }
+
+            data[i] = (dry + (heldSample[ch] - dry) * mix) * gain;
+        }
+    }
+}
+
+juce::AudioProcessorEditor* BitcrusherProcessor::createEditor()
+{
+    // Simple auto-generated UI with a slider per parameter
+    return new juce::GenericAudioProcessorEditor (*this);
+}
+
+void BitcrusherProcessor::getStateInformation (juce::MemoryBlock& destData)
+{
+    if (auto xml = apvts.copyState().createXml())
+        copyXmlToBinary (*xml, destData);
+}
+
+void BitcrusherProcessor::setStateInformation (const void* data, int sizeInBytes)
+{
+    if (auto xml = getXmlFromBinary (data, sizeInBytes))
+        if (xml->hasTagName (apvts.state.getType()))
+            apvts.replaceState (juce::ValueTree::fromXml (*xml));
+}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+{
+    return new BitcrusherProcessor();
+}
+
+#pragma once
+
+#include <juce_audio_processors/juce_audio_processors.h>
+
+class BitcrusherProcessor : public juce::AudioProcessor
+{
+public:
+    BitcrusherProcessor();
+    ~BitcrusherProcessor() override = default;
+
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override {}
+    bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+
+    const juce::String getName() const override { return "Simple Bitcrusher"; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.0; }
+
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+
+    void getStateInformation (juce::MemoryBlock& destData) override;
+    void setStateInformation (const void* data, int sizeInBytes) override;
+
+    juce::AudioProcessorValueTreeState apvts;
+
+private:
+    static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
+
+    static constexpr int maxChannels = 2;
+    float heldSample[maxChannels] { 0.0f, 0.0f };
+    float phase[maxChannels]      { 0.0f, 0.0f };
+
+    juce::SmoothedValue<float> mixSmoothed, gainSmoothed;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (BitcrusherProcessor)
+};
